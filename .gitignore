@@ -1,0 +1,6 @@
+.env
+__pycache__/
+*.py[cod]
+data/
+.venv/
+PRD GATE PLATE NUMBER AUTOMATIC.pdf

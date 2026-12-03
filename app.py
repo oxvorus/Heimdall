@@ -1,4 +1,5 @@
 import csv
+import cv2
 import io
 import os
 import re
@@ -13,7 +14,7 @@ import urllib.request
 from pathlib import Path
 
 from dotenv import load_dotenv
-from flask import Flask, current_app, flash, g, redirect, render_template, request, url_for
+from flask import Flask, Response, current_app, flash, g, redirect, render_template, request, url_for
 
 
 ROOT = Path(__file__).resolve().parent
@@ -127,17 +128,8 @@ def init_db():
         )
     if "reviewed_at" not in detection_columns:
         database.execute("ALTER TABLE detections ADD COLUMN reviewed_at TEXT")
-    database.execute(
-        "INSERT OR IGNORE INTO settings (key, value) VALUES ('camera_url', ?)",
-        (current_app.config["CAMERA_URL"],),
-    )
     database.commit()
     database.close()
-
-
-def get_setting(key):
-    row = get_db().execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-    return row["value"] if row else ""
 
 
 def process_plate(value):
@@ -195,6 +187,8 @@ class CameraMonitor:
         self.stop_event = threading.Event()
         self.thread = None
         self.error = ""
+        self.frame_lock = threading.Lock()
+        self.latest_frame = None
 
     @property
     def running(self):
@@ -213,32 +207,62 @@ class CameraMonitor:
     def stop(self):
         self.stop_event.set()
 
+    def get_frame(self):
+        with self.frame_lock:
+            return self.latest_frame
+
     def _run(self, app):
         with app.app_context():
-            while not self.stop_event.is_set():
-                camera_url = get_setting("camera_url")
-                try:
-                    req = urllib.request.Request(
-                        camera_url, headers={"User-Agent": "GerbangWarga/1.0"}
-                    )
-                    with urllib.request.urlopen(req, timeout=5) as response:
-                        image_bytes = response.read(8 * 1024 * 1024)
-                    plate = recognize_plate(
-                        image_bytes, current_app.config["TESSERACT_CMD"]
-                    )
-                    self.error = ""
-                    if plate:
-                        process_plate(plate)
-                except (
-                    urllib.error.HTTPError,
-                    urllib.error.URLError,
-                    TimeoutError,
-                    OSError,
-                    subprocess.SubprocessError,
-                    UnicodeError,
-                ) as error:
-                    self.error = str(error)
-                self.stop_event.wait(2)
+            try:
+                capture = cv2.VideoCapture(0)
+            except cv2.error as error:
+                self.error = str(error)
+                return
+            if not capture.isOpened():
+                self.error = "Tidak dapat membuka webcam laptop. Pastikan kamera tidak dipakai aplikasi lain."
+                capture.release()
+                return
+
+            next_ocr_at = 0
+            try:
+                while not self.stop_event.is_set():
+                    success, frame = capture.read()
+                    if not success:
+                        self.error = "Gagal membaca gambar dari webcam laptop."
+                        self.stop_event.wait(0.1)
+                        continue
+
+                    encoded, jpeg = cv2.imencode(".jpg", frame)
+                    if not encoded:
+                        self.error = "Gagal memproses gambar dari webcam laptop."
+                        self.stop_event.wait(0.1)
+                        continue
+
+                    image_bytes = jpeg.tobytes()
+                    with self.frame_lock:
+                        self.latest_frame = image_bytes
+
+                    now = time.monotonic()
+                    if now >= next_ocr_at:
+                        try:
+                            plate = recognize_plate(
+                                image_bytes, current_app.config["TESSERACT_CMD"]
+                            )
+                            self.error = ""
+                            if plate:
+                                process_plate(plate)
+                        except (
+                            OSError,
+                            subprocess.SubprocessError,
+                            UnicodeError,
+                        ) as error:
+                            self.error = str(error)
+                        next_ocr_at = now + 2
+                    self.stop_event.wait(0.03)
+            except cv2.error as error:
+                self.error = str(error)
+            finally:
+                capture.release()
 
 
 def create_app(test_config=None):
@@ -247,9 +271,6 @@ def create_app(test_config=None):
     app.config.from_mapping(
         SECRET_KEY=os.environ.get("SECRET_KEY", "local-development-only"),
         DATABASE=str(ROOT / "data" / "gerbang.db"),
-        CAMERA_URL=os.environ.get(
-            "CAMERA_URL", ""
-        ),
         TESSERACT_CMD=os.environ.get("TESSERACT_CMD", "tesseract"),
         TELEGRAM_BOT_TOKEN=os.environ.get("TELEGRAM_BOT_TOKEN"),
         TELEGRAM_CHAT_ID=os.environ.get("TELEGRAM_CHAT_ID"),
@@ -297,7 +318,6 @@ def create_app(test_config=None):
             unknown_count=unknown_count,
             review_queue=review_queue,
             latest_detection=detections[0] if detections else None,
-            camera_url=get_setting("camera_url"),
             monitor_running=monitor.running,
             monitor_error=monitor.error,
             tesseract_ready=bool(
@@ -310,22 +330,12 @@ def create_app(test_config=None):
             ),
         )
 
-    @app.post("/camera")
-    def update_camera():
-        camera_url = request.form.get("camera_url", "").strip()
-        parsed = urllib.parse.urlparse(camera_url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            flash("URL kamera harus berupa alamat HTTP/HTTPS yang valid.", "error")
-            return redirect(url_for("index"))
-        if parsed.path in ("", "/"):
-            camera_url = urllib.parse.urlunparse(parsed._replace(path="/shot.jpg"))
-        get_db().execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES ('camera_url', ?)",
-            (camera_url,),
-        )
-        get_db().commit()
-        flash("Alamat kamera disimpan.", "success")
-        return redirect(url_for("index"))
+    @app.get("/camera/frame")
+    def camera_frame():
+        frame = current_app.extensions["camera_monitor"].get_frame()
+        if frame is None:
+            return Response(status=503)
+        return Response(frame, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
 
     @app.post("/residents")
     def add_resident():
@@ -397,11 +407,6 @@ def create_app(test_config=None):
 
     @app.post("/monitor/start")
     def start_monitor():
-        camera_url = get_setting("camera_url")
-        parsed = urllib.parse.urlparse(camera_url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            flash("Simpan alamat IP Webcam sebelum memulai pemantauan.", "error")
-            return redirect(url_for("index"))
         current_app.extensions["camera_monitor"].start(current_app._get_current_object())
         flash("Pemantauan kamera dimulai.", "success")
         return redirect(url_for("index"))

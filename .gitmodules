@@ -1,0 +1,3 @@
+[submodule "datasets/indonesian-license-plate"]
+	path = datasets/indonesian-license-plate
+	url = https://github.com/salsabilaputri95/Indonesian-License-Plate-Lighting-Dataset.git

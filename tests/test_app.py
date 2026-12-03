@@ -2,6 +2,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from app import create_app, get_db, normalize_plate
 
@@ -110,32 +111,31 @@ class GateAppTests(unittest.TestCase):
             self.assertEqual(detection["review_status"], "pending")
             self.assertIsNone(detection["reviewed_at"])
 
-    def test_invalid_camera_url_is_rejected(self):
-        response = self.client.post(
-            "/camera", data={"camera_url": "file:///private/photo.jpg"}, follow_redirects=True
-        )
-        self.assertIn(b"URL kamera harus berupa", response.data)
+    def test_dashboard_uses_laptop_webcam(self):
+        response = self.client.get("/")
+        self.assertIn(b"Preview langsung dari webcam laptop", response.data)
+        self.assertIn(b"/camera/frame", response.data)
+        self.assertNotIn(b"IP Webcam", response.data)
 
-    def test_camera_base_address_adds_snapshot_path(self):
-        response = self.client.post(
-            "/camera",
-            data={"camera_url": "http://192.168.1.10:8080/"},
-            follow_redirects=True,
-        )
-        self.assertIn(b"Alamat IP Webcam", response.data)
-        with self.app.app_context():
-            from app import get_setting
+    def test_monitor_starts_with_default_webcam(self):
+        monitor = self.app.extensions["camera_monitor"]
+        with patch.object(monitor, "start") as start:
+            response = self.client.post("/monitor/start", follow_redirects=True)
+        self.assertIn(b"Pemantauan kamera dimulai", response.data)
+        start.assert_called_once()
 
-            self.assertEqual(
-                get_setting("camera_url"), "http://192.168.1.10:8080/shot.jpg"
-            )
+    def test_camera_frame_is_unavailable_before_capture(self):
+        response = self.client.get("/camera/frame")
+        self.assertEqual(response.status_code, 503)
 
-    def test_monitor_requires_camera_address(self):
-        response = self.client.post(
-            "/monitor/start", follow_redirects=True
-        )
-        self.assertIn(b"Simpan alamat IP Webcam sebelum memulai", response.data)
-        self.assertFalse(self.app.extensions["camera_monitor"].running)
+    def test_camera_frame_serves_latest_jpeg(self):
+        monitor = self.app.extensions["camera_monitor"]
+        with monitor.frame_lock:
+            monitor.latest_frame = b"jpeg-frame"
+        response = self.client.get("/camera/frame")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "image/jpeg")
+        self.assertEqual(response.data, b"jpeg-frame")
 
 
 if __name__ == "__main__":

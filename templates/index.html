@@ -172,7 +172,7 @@
         <a class="nav-link" href="#camera"><span class="nav-icon">▣</span>Pengaturan kamera</a>
         <div class="nav-label" style="margin-top: 18px">STATUS PROTOTYPE</div>
         <span class="nav-link"><span class="nav-icon">◉</span>Gerbang simulasi</span>
-        <span class="nav-link"><span class="nav-icon">⌁</span>Laptop + HP IP Webcam</span>
+        <span class="nav-link"><span class="nav-icon">⌁</span>Webcam laptop</span>
       </nav>
       <div class="sidebar-note">
         <strong>Prototype tanpa hardware gate</strong>
@@ -196,8 +196,8 @@
 
       <div class="banner">
         <span>ⓘ</span>
-        <div><strong>Perangkat prototype: laptop dan HP dengan aplikasi IP Webcam.</strong>
-          Sambungkan keduanya ke jaringan yang sama, lalu masukkan alamat IP Webcam di bawah.
+        <div><strong>Perangkat prototype: laptop dengan webcam internal atau webcam USB.</strong>
+          Webcam laptop digunakan langsung; pastikan kamera tidak sedang dipakai aplikasi lain.
           Status buka/tutup di dashboard bukan kontrol gerbang fisik.</div>
       </div>
 
@@ -234,20 +234,16 @@
       <div class="main-grid">
         <section class="panel" id="camera">
           <div class="panel-head">
-            <div><h2>Live camera</h2><p>Snapshot dari kamera HP melalui IP Webcam</p></div>
+            <div><h2>Live camera</h2><p>Preview langsung dari webcam laptop</p></div>
             <span class="pill"><span class="dot {{ 'off' if not monitor_running else '' }}"></span>{{ "Pemantauan aktif" if monitor_running else "Pemantauan berhenti" }}</span>
           </div>
           <div class="panel-body">
             <div class="camera-frame" id="camera-frame">
-              <span class="camera-live"><span class="dot"></span>IP WEBCAM</span>
-              {% if camera_url %}
-                <img src="{{ camera_url }}" alt="Snapshot kamera IP Webcam" id="camera-image">
-                <div class="camera-empty" id="camera-empty" hidden>
-                  Preview belum tersedia.<br>Pastikan IP HP benar dan HP/laptop memakai jaringan yang sama.
-                </div>
-              {% else %}
-                <div class="camera-empty">Masukkan alamat server yang tampil di aplikasi IP Webcam untuk melihat preview.</div>
-              {% endif %}
+              <span class="camera-live"><span class="dot"></span>WEBCAM LAPTOP</span>
+              <img src="{{ url_for('camera_frame') }}" alt="Preview webcam laptop" id="camera-image" hidden>
+              <div class="camera-empty" id="camera-empty">
+                Preview webcam tampil setelah pemantauan dimulai.
+              </div>
             </div>
             <div class="camera-controls">
               <form method="post" action="{{ url_for('start_monitor') }}">
@@ -256,16 +252,8 @@
               <form method="post" action="{{ url_for('stop_monitor') }}">
                 <button class="secondary" type="submit" {% if not monitor_running %}disabled{% endif %}>Hentikan</button>
               </form>
-              <small>Memeriksa snapshot tiap 2 detik saat aktif</small>
+              <small>Preview langsung · pemeriksaan plat tiap 2 detik</small>
             </div>
-            <form method="post" action="{{ url_for('update_camera') }}">
-              <label class="field-label" for="camera_url">Alamat IP Webcam</label>
-              <div class="form-row">
-                <label><input id="camera_url" name="camera_url" value="{{ camera_url }}" placeholder="http://192.168.1.10:8080" required></label>
-                <button type="submit">Simpan alamat</button>
-              </div>
-              <div class="notice-inline">Masukkan alamat server yang tampil di aplikasi IP Webcam. Contoh: http://192.168.1.10:8080 — endpoint snapshot /shot.jpg ditambahkan otomatis.</div>
-            </form>
             {% if monitor_error %}<p class="notice-inline bad"><strong>Masalah kamera/OCR:</strong> {{ monitor_error }}</p>{% endif %}
             <div class="ocr-line"><span class="dot {{ 'off' if not tesseract_ready else '' }}"></span>
               OCR Tesseract {{ "siap" if tesseract_ready else "belum terpasang atau belum terverifikasi" }}
@@ -433,7 +421,9 @@
     if (cameraImage && cameraEmpty) {
       cameraImage.addEventListener("error", () => {
         cameraImage.hidden = true;
-        cameraEmpty.hidden = false;
+        if (!{{ "true" if monitor_running else "false" }}) {
+          cameraEmpty.hidden = false;
+        }
       });
       cameraImage.addEventListener("load", () => {
         cameraImage.hidden = false;
@@ -444,7 +434,7 @@
         const current = new URL(cameraImage.src);
         current.searchParams.set("_refresh", Date.now());
         cameraImage.src = current.toString();
-      }, 2500);
+      }, 750);
       {% endif %}
     }
   </script>

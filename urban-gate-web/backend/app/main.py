@@ -82,6 +82,34 @@ def normalized(text: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", text.upper())
 
 
+OCR_CONFUSIONS = {"O": "0", "0": "O", "I": "1", "1": "I", "Z": "2", "2": "Z",
+                  "S": "5", "5": "S", "B": "8", "8": "B", "G": "6", "6": "G"}
+
+
+def match_registered_plate(plate: str, vehicles: list[Vehicle], confidence: float, threshold: float) -> tuple[Optional[Vehicle], bool]:
+    """Resolve exact OCR or one common OCR character confusion against registry.
+
+    Fuzzy resolution is only used at high OCR confidence and only when there is
+    exactly one matching registered vehicle. Ambiguous guesses are reviewed.
+    """
+    if not plate:
+        return None, False
+    exact = [vehicle for vehicle in vehicles if vehicle.plate == plate]
+    if len(exact) == 1:
+        return exact[0], False
+    if confidence < max(threshold, 0.85):
+        return None, False
+    candidates = []
+    for vehicle in vehicles:
+        registered = vehicle.plate
+        if len(registered) != len(plate):
+            continue
+        differences = [(read, expected) for read, expected in zip(plate, registered) if read != expected]
+        if len(differences) == 1 and differences[0][1] == OCR_CONFUSIONS.get(differences[0][0]):
+            candidates.append(vehicle)
+    return (candidates[0], True) if len(candidates) == 1 else (None, False)
+
+
 def read_plate(image: Path) -> tuple[str, float, list[list[float]], bool]:
     global _model, _reader
     if not MODEL_PATH.exists():
@@ -225,12 +253,17 @@ async def detect(file: UploadFile = File(...), override_plate: str = Form(defaul
         plate = normalized(override_plate); confidence = max(confidence, 0.99)
     with Session() as db:
         setting = db.query(Setting).first()
-        vehicle = db.query(Vehicle).filter_by(plate=plate).first() if plate else None
+        registered_vehicles = db.query(Vehicle).all()
+        vehicle, fuzzy_match = match_registered_plate(plate, registered_vehicles, confidence, setting.threshold)
+        if fuzzy_match and vehicle:
+            plate = vehicle.plate
         if not plate: decision, reason = "TINJAU", "Plat tidak terbaca; perlu pemeriksaan petugas"
         elif vehicle and not vehicle.active: decision, reason = "TOLAK", "Kendaraan terdaftar tetapi berstatus nonaktif"
         elif vehicle and confidence >= setting.threshold: decision, reason = "BUKA", "Plat aktif cocok dan melewati ambang keyakinan"
         elif vehicle: decision, reason = "TINJAU", "Keyakinan OCR di bawah ambang"
         else: decision, reason = "TINJAU", "Plat belum terdaftar; verifikasi petugas diperlukan"
+        if fuzzy_match and vehicle and vehicle.active and decision == "BUKA":
+            reason = "OCR dikoreksi otomatis melalui kecocokan unik pada daftar kendaraan"
         log = AccessLog(plate_detected=plate, confidence=confidence, decision=decision, reason=reason, image_path=filename)
         db.add(log); db.commit(); db.refresh(log)
         if decision == "BUKA": setting.gate_open = True; db.commit()

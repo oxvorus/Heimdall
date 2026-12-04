@@ -6,6 +6,7 @@ import threading
 from io import BytesIO
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -104,6 +105,53 @@ def normalized(text: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", text.upper())
 
 
+def read_plate_by_layout(reader, crop, cv2, np) -> Optional[tuple[str, float]]:
+    image = cv2.cvtColor(np.asarray(crop.convert("RGB")), cv2.COLOR_RGB2BGR)
+    height, width = image.shape[:2]
+    if width < 3 or height < 3:
+        return None
+
+    def recognize(region, allowlist: str, pattern: str) -> Optional[tuple[str, float]]:
+        region_height, region_width = region.shape[:2]
+        result = reader.recognize(region, horizontal_list=[[0, region_width, 0, region_height]], free_list=[],
+                                  detail=1, allowlist=allowlist)
+        candidates = [
+            (normalized(item[1]), float(item[2]))
+            for item in result
+            if re.fullmatch(pattern, normalized(item[1]))
+        ]
+        return max(candidates, key=lambda item: item[1]) if candidates else None
+
+    # Split the common plate layout to avoid mixing in other text from the crop.
+    prefix = recognize(image[
+        round(height * 0.115):round(height * 0.77),
+        :round(width * 0.206)
+    ], "ABCDEFGHIJKLMNOPQRSTUVWXYZ", r"[A-Z]{1,2}")
+
+    # Deskew the numeric and suffix groups independently for this camera angle.
+    number_angle = -7
+    number_transform = cv2.getRotationMatrix2D((width / 2, height / 2), number_angle, 1)
+    number_image = cv2.warpAffine(image, number_transform, (width, height), flags=cv2.INTER_CUBIC,
+                                  borderMode=cv2.BORDER_REPLICATE)
+    number = recognize(number_image[
+        :,
+        round(width * 0.147):round(width * 0.692)
+    ], "0123456789", r"\d{1,4}")
+
+    suffix_angle = -5
+    suffix_transform = cv2.getRotationMatrix2D((width / 2, height / 2), suffix_angle, 1)
+    suffix_image = cv2.warpAffine(image, suffix_transform, (width, height), flags=cv2.INTER_CUBIC,
+                                  borderMode=cv2.BORDER_REPLICATE)
+    suffix = recognize(suffix_image[
+        :,
+        round(width * 0.647):
+    ], "ABCDEFGHIJKLMNOPQRSTUVWXYZ", r"[A-Z]{1,3}")
+
+    if not prefix or not number or not suffix:
+        return None
+    return prefix[0] + number[0] + suffix[0], min(prefix[1], number[1], suffix[1])
+
+
 OCR_CONFUSIONS = {"O": "0", "0": "O", "I": "1", "1": "I", "Z": "2", "2": "Z",
                   "S": "5", "5": "S", "B": "8", "8": "B", "G": "6", "6": "G"}
 
@@ -157,6 +205,7 @@ def read_plate(image: Path) -> tuple[str, float, list[list[float]], bool]:
         import cv2
         import numpy as np
         texts = []
+        layout_texts = []
         for crop in crops:
             crop_array = cv2.cvtColor(np.asarray(crop.convert("RGB")), cv2.COLOR_RGB2BGR)
             height, width = crop_array.shape[:2]
@@ -164,9 +213,16 @@ def read_plate(image: Path) -> tuple[str, float, list[list[float]], bool]:
                                        detail=1, allowlist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
             if result:
                 texts.append((normalized(result[0][1]), float(result[0][2])))
+            layout_result = read_plate_by_layout(_reader, crop, cv2, np)
+            if layout_result:
+                layout_texts.append(layout_result)
         if not texts:
-            return "", 0, boxes, True
-        best = max(texts, key=lambda item: (min(len(item[0]), 10), item[1]))
+            if not layout_texts:
+                return "", 0, boxes, True
+        if layout_texts:
+            best = max(layout_texts, key=lambda item: item[1])
+        else:
+            best = max(texts, key=lambda item: (min(len(item[0]), 10), item[1]))
         return best[0], float(best[1]), boxes, True
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Model gagal memproses gambar: {exc}") from exc

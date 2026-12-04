@@ -1,0 +1,1 @@
+model = YOLO("plat.pt")

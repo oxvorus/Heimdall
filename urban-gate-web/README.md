@@ -33,7 +33,7 @@ npm run dev
 
 Buka http://localhost:3000. URL API dapat dioverride dengan `VITE_API_URL` sebelum menjalankan Vite.
 
-Pada halaman Live Scan, pilih **Mulai webcam**, izinkan akses kamera di browser, lalu pilih **Ambil gambar & scan** untuk mengirim foto ke API. Akses webcam memerlukan localhost atau HTTPS. Pembacaan plat memerlukan file model `plat.pt` di `backend/` atau root repository; tanpa model, foto tetap bisa diunggah tetapi deteksi otomatis tidak tersedia. YOLO dan EasyOCR dimuat saat API mulai agar scan pertama tidak terkena waktu pemuatan model; pemrosesan OCR langsung memakai area plat hasil YOLO tanpa menjalankan detektor teks kedua. Jika area deteksi memuat teks tambahan, OCR juga membaca kode wilayah, angka, dan akhiran secara terpisah; confidence hasil gabungan memakai confidence terendah agar bacaan yang meragukan tetap ditinjau petugas.
+Pada halaman Live Scan, pilih **Mulai webcam**, izinkan akses kamera di browser, lalu pilih **Ambil gambar & scan** untuk mengirim foto ke API. Akses webcam memerlukan localhost atau HTTPS. Pembacaan plat memerlukan file model `plat.pt` di `backend/` atau root repository; tanpa model, foto tetap bisa diunggah tetapi deteksi otomatis tidak tersedia. YOLO dan EasyOCR dimuat saat API mulai. OCR membaca beberapa skala crop hasil deteksi YOLO, lalu menggabungkan teks berdasarkan posisi baris dan pola plat. Jika YOLO tidak menemukan area plat, EasyOCR mencoba membaca seluruh gambar. Bacaan yang tidak cukup yakin tetap perlu ditinjau petugas.
 
 ## Catatan demo
 

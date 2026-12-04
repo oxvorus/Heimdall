@@ -91,7 +91,7 @@ def initialize_models() -> None:
             if _model is None:
                 _model = YOLO(str(MODEL_PATH))
             if _reader is None:
-                _reader = easyocr.Reader(["en"], gpu=False, detector=False, verbose=False)
+                _reader = easyocr.Reader(["en"], gpu=False, detector=True, verbose=False)
     except Exception as exc:
         raise RuntimeError(f"Failed to initialize plate recognition models: {exc}") from exc
 
@@ -105,55 +105,163 @@ def normalized(text: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", text.upper())
 
 
-def read_plate_by_layout(reader, crop, cv2, np) -> Optional[tuple[str, float]]:
-    image = cv2.cvtColor(np.asarray(crop.convert("RGB")), cv2.COLOR_RGB2BGR)
-    height, width = image.shape[:2]
-    if width < 3 or height < 3:
-        return None
-
-    def recognize(region, allowlist: str, pattern: str) -> Optional[tuple[str, float]]:
-        region_height, region_width = region.shape[:2]
-        result = reader.recognize(region, horizontal_list=[[0, region_width, 0, region_height]], free_list=[],
-                                  detail=1, allowlist=allowlist)
-        candidates = [
-            (normalized(item[1]), float(item[2]))
-            for item in result
-            if re.fullmatch(pattern, normalized(item[1]))
-        ]
-        return max(candidates, key=lambda item: item[1]) if candidates else None
-
-    # Split the common plate layout to avoid mixing in other text from the crop.
-    prefix = recognize(image[
-        round(height * 0.115):round(height * 0.77),
-        :round(width * 0.206)
-    ], "ABCDEFGHIJKLMNOPQRSTUVWXYZ", r"[A-Z]{1,2}")
-
-    # Deskew the numeric and suffix groups independently for this camera angle.
-    number_angle = -7
-    number_transform = cv2.getRotationMatrix2D((width / 2, height / 2), number_angle, 1)
-    number_image = cv2.warpAffine(image, number_transform, (width, height), flags=cv2.INTER_CUBIC,
-                                  borderMode=cv2.BORDER_REPLICATE)
-    number = recognize(number_image[
-        :,
-        round(width * 0.147):round(width * 0.692)
-    ], "0123456789", r"\d{1,4}")
-
-    suffix_angle = -5
-    suffix_transform = cv2.getRotationMatrix2D((width / 2, height / 2), suffix_angle, 1)
-    suffix_image = cv2.warpAffine(image, suffix_transform, (width, height), flags=cv2.INTER_CUBIC,
-                                  borderMode=cv2.BORDER_REPLICATE)
-    suffix = recognize(suffix_image[
-        :,
-        round(width * 0.647):
-    ], "ABCDEFGHIJKLMNOPQRSTUVWXYZ", r"[A-Z]{1,3}")
-
-    if not prefix or not number or not suffix:
-        return None
-    return prefix[0] + number[0] + suffix[0], min(prefix[1], number[1], suffix[1])
-
-
 OCR_CONFUSIONS = {"O": "0", "0": "O", "I": "1", "1": "I", "Z": "2", "2": "Z",
-                  "S": "5", "5": "S", "B": "8", "8": "B", "G": "6", "6": "G"}
+                  "S": "5", "5": "S", "B": "8", "8": "B", "G": "6", "6": "G", "Q": "O"}
+
+
+def _segment_variants(text: str, letters: bool, confidence: float) -> list[tuple[str, int]]:
+    allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if letters else "0123456789"
+    variants = [("", 0)]
+    for character in text:
+        choices = []
+        if character in allowed:
+            if not (letters and character == "Q" and confidence < 0.7):
+                choices.append((character, 0))
+        corrected = OCR_CONFUSIONS.get(character)
+        if corrected and corrected in allowed and corrected != character:
+            choices.append((corrected, 1))
+        if not choices:
+            return []
+        variants = [
+            (prefix + choice, edits + correction)
+            for prefix, edits in variants
+            for choice, correction in choices
+            if edits + correction <= 2
+        ]
+    return variants
+
+
+def _parse_plate_reading(text: str, confidence: float,
+                         prefix_hint: Optional[tuple[str, float]] = None) -> list[tuple[str, float]]:
+    text = normalized(text)
+    if not text:
+        return []
+
+    candidates = {}
+    if prefix_hint:
+        prefix_text, prefix_confidence = prefix_hint
+        prefix_options = _segment_variants(normalized(prefix_text), True, prefix_confidence)
+        for prefix, prefix_edits in prefix_options:
+            if not 1 <= len(prefix) <= 2:
+                continue
+            for number_length in range(1, 5):
+                suffix_length = len(text) - number_length
+                if not 1 <= suffix_length <= 3 or (number_length < 3 and confidence < 0.85):
+                    continue
+                number_options = _segment_variants(text[:number_length], False, confidence)
+                suffix_options = _segment_variants(text[number_length:], True, confidence)
+                for number, number_edits in number_options:
+                    for suffix, suffix_edits in suffix_options:
+                        edits = prefix_edits + number_edits + suffix_edits
+                        plate = prefix + number + suffix
+                        score = min(confidence, prefix_confidence) * (0.85 ** edits)
+                        candidates[plate] = max(candidates.get(plate, 0.0), score)
+    elif not text[0].isdigit():
+        for prefix_length in range(1, 3):
+            for number_length in range(1, 5):
+                suffix_length = len(text) - prefix_length - number_length
+                if not 1 <= suffix_length <= 3 or (number_length < 3 and confidence < 0.85):
+                    continue
+                prefix_options = _segment_variants(text[:prefix_length], True, confidence)
+                number_options = _segment_variants(text[prefix_length:prefix_length + number_length], False, confidence)
+                suffix_options = _segment_variants(text[prefix_length + number_length:], True, confidence)
+                for prefix, prefix_edits in prefix_options:
+                    for number, number_edits in number_options:
+                        for suffix, suffix_edits in suffix_options:
+                            edits = prefix_edits + number_edits + suffix_edits
+                            plate = prefix + number + suffix
+                            score = confidence * (0.85 ** edits)
+                            candidates[plate] = max(candidates.get(plate, 0.0), score)
+    return list(candidates.items())
+
+
+def _read_text_rows(reader, image) -> list[tuple[str, float, list[tuple[float, float, float, float, str, float]]]]:
+    detections = reader.readtext(image, detail=1, paragraph=False,
+                                 allowlist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+                                 canvas_size=1600, mag_ratio=1.0)
+    items = []
+    for box, text, confidence in detections:
+        text = normalized(text)
+        if not text:
+            continue
+        xs = [float(point[0]) for point in box]
+        ys = [float(point[1]) for point in box]
+        items.append((min(xs), min(ys), max(xs), max(ys), text, float(confidence)))
+
+    rows = []
+    for item in sorted(items, key=lambda value: (value[1] + value[3]) / 2):
+        x1, y1, x2, y2, _, _ = item
+        item_height = y2 - y1
+        row = None
+        for candidate in rows:
+            top = min(part[1] for part in candidate)
+            bottom = max(part[3] for part in candidate)
+            overlap = max(0.0, min(bottom, y2) - max(top, y1))
+            overlap_ratio = overlap / max(1.0, min(bottom - top, item_height))
+            center_delta = abs((top + bottom - y1 - y2) / 2)
+            if overlap_ratio >= 0.25 or center_delta <= 0.65 * max(bottom - top, item_height):
+                row = candidate
+                break
+        if row is None:
+            rows.append([item])
+        else:
+            row.append(item)
+
+    result = []
+    for row in rows:
+        row.sort(key=lambda value: value[0])
+        result.append(("".join(item[4] for item in row),
+                       min(item[5] for item in row), row))
+    return result
+
+
+def _infer_region_prefix(reader, image, row) -> Optional[tuple[str, float]]:
+    numeric_items = [item for item in row if sum(character.isdigit() for character in item[4]) >= 2]
+    if not numeric_items:
+        return None
+    numeric = max(numeric_items, key=lambda item: (sum(character.isdigit() for character in item[4]), item[5]))
+    x1, y1, _, y2, _, _ = numeric
+    height = max(3.0, y2 - y1)
+    image_height, image_width = image.shape[:2]
+    candidates = []
+
+    for start_factor in (0.8, 1.0):
+        left = max(0, round(x1 - height * start_factor))
+        right = max(0, round(x1 - height * 0.2))
+        top = max(0, round(y1 + height * 0.1))
+        bottom = min(image_height, round(y2 - height * 0.1))
+        if right <= left or bottom <= top:
+            continue
+        region = image[top:bottom, left:right]
+        region_height, region_width = region.shape[:2]
+        result = reader.recognize(region, horizontal_list=[[0, region_width, 0, region_height]],
+                                  free_list=[], detail=1, allowlist="ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        for item in result:
+            text = normalized(item[1])
+            if re.fullmatch(r"[A-Z]{1,2}", text):
+                candidates.append((text, float(item[2])))
+    return max(candidates, key=lambda item: item[1]) if candidates else None
+
+
+def _plate_candidates_from_view(reader, image) -> dict[str, float]:
+    candidates = {}
+    for text, confidence, row in _read_text_rows(reader, image):
+        readings = _parse_plate_reading(text, confidence)
+        if not readings and text and text[0].isdigit():
+            prefix = _infer_region_prefix(reader, image, row)
+            if prefix:
+                readings = _parse_plate_reading(text, confidence, prefix)
+        for plate, score in readings:
+            candidates[plate] = max(candidates.get(plate, 0.0), score)
+    return candidates
+
+
+def _resize_ocr_image(image, cv2, scale: float = 1.0, max_dimension: int = 1280):
+    height, width = image.shape[:2]
+    target_scale = min(scale, max_dimension / max(height, width))
+    if abs(target_scale - 1.0) < 0.001:
+        return image
+    return cv2.resize(image, None, fx=target_scale, fy=target_scale, interpolation=cv2.INTER_CUBIC)
 
 
 def match_registered_plate(plate: str, vehicles: list[Vehicle], confidence: float, threshold: float) -> tuple[Optional[Vehicle], bool]:
@@ -190,40 +298,67 @@ def read_plate(image: Path) -> tuple[str, float, list[list[float]], bool]:
                 from ultralytics import YOLO
                 _model = YOLO(str(MODEL_PATH))
             results = _model.predict(str(image), verbose=False, conf=0.2)
-        boxes, crops = [], []
+        boxes = []
         from PIL import Image
-        img = Image.open(image).convert("RGB")
-        for box in results[0].boxes:
-            x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
-            boxes.append([x1, y1, x2, y2])
-            crops.append(img.crop((max(0, x1), max(0, y1), min(img.width, x2), min(img.height, y2))))
-        if not crops:
-            return "", 0, [], True
-        if _reader is None:
-            import easyocr
-            _reader = easyocr.Reader(["en"], gpu=False, detector=False, verbose=False)
         import cv2
         import numpy as np
-        texts = []
-        layout_texts = []
-        for crop in crops:
-            crop_array = cv2.cvtColor(np.asarray(crop.convert("RGB")), cv2.COLOR_RGB2BGR)
-            height, width = crop_array.shape[:2]
-            result = _reader.recognize(crop_array, horizontal_list=[[0, width, 0, height]], free_list=[],
-                                       detail=1, allowlist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
-            if result:
-                texts.append((normalized(result[0][1]), float(result[0][2])))
-            layout_result = read_plate_by_layout(_reader, crop, cv2, np)
-            if layout_result:
-                layout_texts.append(layout_result)
-        if not texts:
-            if not layout_texts:
-                return "", 0, boxes, True
-        if layout_texts:
-            best = max(layout_texts, key=lambda item: item[1])
+        with Image.open(image) as source:
+            img = source.convert("RGB")
+            frame = np.asarray(img)
+            for box in results[0].boxes:
+                x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
+                boxes.append([x1, y1, x2, y2])
+        if _reader is None:
+            import easyocr
+            _reader = easyocr.Reader(["en"], gpu=False, detector=True, verbose=False)
+
+        views = []
+        if boxes:
+            for x1, y1, x2, y2 in boxes:
+                left, top = max(0, x1), max(0, y1)
+                right, bottom = min(img.width, x2), min(img.height, y2)
+                if right <= left or bottom <= top:
+                    continue
+                crop = np.asarray(img.crop((left, top, right, bottom)))
+                views.append(_resize_ocr_image(crop, cv2, scale=1.5))
+
+                pad_x = max(1, round((right - left) * 0.08))
+                pad_y = max(1, round((bottom - top) * 0.08))
+                padded = np.asarray(img.crop((max(0, left - pad_x), max(0, top - pad_y),
+                                              min(img.width, right + pad_x), min(img.height, bottom + pad_y))))
+                views.append(_resize_ocr_image(padded, cv2))
         else:
-            best = max(texts, key=lambda item: (min(len(item[0]), 10), item[1]))
-        return best[0], float(best[1]), boxes, True
+            views.append(_resize_ocr_image(frame, cv2))
+
+        candidate_views = [_plate_candidates_from_view(_reader, view) for view in views]
+        best_confidence = max((score for view in candidate_views for score in view.values()), default=0.0)
+        if boxes and best_confidence < 0.45:
+            candidate_views.append(_plate_candidates_from_view(_reader, _resize_ocr_image(frame, cv2)))
+            best_confidence = max((score for view in candidate_views for score in view.values()), default=0.0)
+        if best_confidence < 0.45 and not boxes and max(frame.shape[:2]) <= 640:
+            enlarged = _resize_ocr_image(frame, cv2, scale=1.5)
+            candidate_views.append(_plate_candidates_from_view(_reader, enlarged))
+
+        scores_by_plate = {}
+        candidate_order = []
+        for view in candidate_views:
+            for plate, score in view.items():
+                if plate not in scores_by_plate:
+                    candidate_order.append(plate)
+                    scores_by_plate[plate] = []
+                scores_by_plate.setdefault(plate, []).append(score)
+        if not scores_by_plate:
+            return "", 0, boxes, True
+
+        def rank(plate: str) -> tuple[float, float]:
+            scores = scores_by_plate[plate]
+            confidence = max(scores)
+            consensus = confidence + min(0.12, 0.08 * (len(scores) - 1))
+            return consensus, confidence
+
+        best_consensus = max(rank(plate)[0] for plate in candidate_order)
+        best_plate = next(plate for plate in candidate_order if rank(plate)[0] >= best_consensus - 0.02)
+        return best_plate, max(scores_by_plate[best_plate]), boxes, True
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Model gagal memproses gambar: {exc}") from exc
 

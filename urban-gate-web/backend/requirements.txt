@@ -4,5 +4,5 @@ python-multipart==0.0.20
 sqlalchemy==2.0.39
 pydantic==2.10.6
 ultralytics==8.3.96
-easyocr==1.7.2
+rapidocr-onnxruntime==1.4.4
 Pillow==11.1.0

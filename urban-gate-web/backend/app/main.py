@@ -84,14 +84,16 @@ def initialize_models() -> None:
     if not MODEL_PATH.exists():
         return
     try:
-        import easyocr
+        from rapidocr_onnxruntime import RapidOCR
         from ultralytics import YOLO
+        import torch
 
+        torch.set_num_threads(2)
         with _model_lock:
             if _model is None:
                 _model = YOLO(str(MODEL_PATH))
             if _reader is None:
-                _reader = easyocr.Reader(["en"], gpu=False, detector=True, verbose=False)
+                _reader = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
     except Exception as exc:
         raise RuntimeError(f"Failed to initialize plate recognition models: {exc}") from exc
 
@@ -106,7 +108,7 @@ def normalized(text: str) -> str:
 
 
 OCR_CONFUSIONS = {"O": "0", "0": "O", "I": "1", "1": "I", "Z": "2", "2": "Z",
-                  "S": "5", "5": "S", "B": "8", "8": "B", "G": "6", "6": "G", "Q": "O"}
+                  "S": "5", "5": "S", "B": "8", "8": "B", "G": "6", "6": "G", "Q": "O", "3": "B"}
 
 
 def _segment_variants(text: str, letters: bool, confidence: float) -> list[tuple[str, int]]:
@@ -172,13 +174,35 @@ def _parse_plate_reading(text: str, confidence: float,
                             plate = prefix + number + suffix
                             score = confidence * (0.85 ** edits)
                             candidates[plate] = max(candidates.get(plate, 0.0), score)
+    elif text[0] in "38":
+        prefix_lengths = [1]
+        if len(text) > 1 and text[1].isalpha():
+            prefix_lengths.append(2)
+        for prefix_length in prefix_lengths:
+            prefix_options = _segment_variants(text[:prefix_length], True, confidence)
+            for prefix, prefix_edits in prefix_options:
+                remainder = text[prefix_length:]
+                for number_length in range(1, 5):
+                    suffix_length = len(remainder) - number_length
+                    if not 1 <= suffix_length <= 3 or (number_length < 3 and confidence < 0.85):
+                        continue
+                    number_options = _segment_variants(remainder[:number_length], False, confidence)
+                    suffix_options = _segment_variants(remainder[number_length:], True, confidence)
+                    for number, number_edits in number_options:
+                        for suffix, suffix_edits in suffix_options:
+                            edits = prefix_edits + number_edits + suffix_edits
+                            plate = prefix + number + suffix
+                            score = confidence * (0.85 ** edits)
+                            candidates[plate] = max(candidates.get(plate, 0.0), score)
     return list(candidates.items())
 
 
-def _read_text_rows(reader, image) -> list[tuple[str, float, list[tuple[float, float, float, float, str, float]]]]:
-    detections = reader.readtext(image, detail=1, paragraph=False,
-                                 allowlist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
-                                 canvas_size=1600, mag_ratio=1.0)
+def _read_text_rows(
+    reader, image
+) -> tuple[list[tuple[str, float, list[tuple[float, float, float, float, str, float]]]], bool]:
+    detections, _ = reader(image)
+    if not detections:
+        return [], False
     items = []
     for box, text, confidence in detections:
         text = normalized(text)
@@ -188,18 +212,25 @@ def _read_text_rows(reader, image) -> list[tuple[str, float, list[tuple[float, f
         ys = [float(point[1]) for point in box]
         items.append((min(xs), min(ys), max(xs), max(ys), text, float(confidence)))
 
+    wide_text = [item for item in items if len(item[4]) >= 3]
+    vertical = bool(wide_text) and sorted(
+        (item[2] - item[0]) / max(1.0, item[3] - item[1]) for item in wide_text
+    )[len(wide_text) // 2] < 0.75
+
+    def axis_bounds(item):
+        return (item[0], item[2]) if vertical else (item[1], item[3])
+
     rows = []
-    for item in sorted(items, key=lambda value: (value[1] + value[3]) / 2):
-        x1, y1, x2, y2, _, _ = item
-        item_height = y2 - y1
+    for item in sorted(items, key=lambda value: sum(axis_bounds(value)) / 2):
+        item_start, item_end = axis_bounds(item)
+        item_extent = item_end - item_start
         row = None
         for candidate in rows:
-            top = min(part[1] for part in candidate)
-            bottom = max(part[3] for part in candidate)
-            overlap = max(0.0, min(bottom, y2) - max(top, y1))
-            overlap_ratio = overlap / max(1.0, min(bottom - top, item_height))
-            center_delta = abs((top + bottom - y1 - y2) / 2)
-            if overlap_ratio >= 0.25 or center_delta <= 0.65 * max(bottom - top, item_height):
+            starts_ends = [axis_bounds(part) for part in candidate]
+            row_start = min(bounds[0] for bounds in starts_ends)
+            row_end = max(bounds[1] for bounds in starts_ends)
+            center_delta = abs((row_start + row_end - item_start - item_end) / 2)
+            if center_delta <= 0.35 * max(row_end - row_start, item_extent):
                 row = candidate
                 break
         if row is None:
@@ -209,10 +240,10 @@ def _read_text_rows(reader, image) -> list[tuple[str, float, list[tuple[float, f
 
     result = []
     for row in rows:
-        row.sort(key=lambda value: value[0])
+        row.sort(key=lambda value: value[1] if vertical else value[0])
         result.append(("".join(item[4] for item in row),
                        min(item[5] for item in row), row))
-    return result
+    return result, vertical
 
 
 def _infer_region_prefix(reader, image, row) -> Optional[tuple[str, float]]:
@@ -222,38 +253,37 @@ def _infer_region_prefix(reader, image, row) -> Optional[tuple[str, float]]:
     numeric = max(numeric_items, key=lambda item: (sum(character.isdigit() for character in item[4]), item[5]))
     x1, y1, _, y2, _, _ = numeric
     height = max(3.0, y2 - y1)
-    image_height, image_width = image.shape[:2]
+    image_height = image.shape[0]
     candidates = []
 
-    for start_factor in (0.8, 1.0):
-        left = max(0, round(x1 - height * start_factor))
-        right = max(0, round(x1 - height * 0.2))
-        top = max(0, round(y1 + height * 0.1))
-        bottom = min(image_height, round(y2 - height * 0.1))
-        if right <= left or bottom <= top:
-            continue
+    left = max(0, round(x1 - height * 1.5))
+    right = max(0, round(x1 - height * 0.15))
+    top = max(0, round(y1 + height * 0.1))
+    bottom = min(image_height, round(y2 - height * 0.1))
+    if right > left and bottom > top:
         region = image[top:bottom, left:right]
-        region_height, region_width = region.shape[:2]
-        result = reader.recognize(region, horizontal_list=[[0, region_width, 0, region_height]],
-                                  free_list=[], detail=1, allowlist="ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-        for item in result:
-            text = normalized(item[1])
+        rows, _ = _read_text_rows(reader, region)
+        for text, confidence, _ in rows:
+            text = normalized(text)
             if re.fullmatch(r"[A-Z]{1,2}", text):
-                candidates.append((text, float(item[2])))
+                candidates.append((text, confidence))
     return max(candidates, key=lambda item: item[1]) if candidates else None
 
 
-def _plate_candidates_from_view(reader, image) -> dict[str, float]:
+def _plate_candidates_from_view(reader, image) -> tuple[dict[str, float], bool]:
     candidates = {}
-    for text, confidence, row in _read_text_rows(reader, image):
+    rows, vertical = _read_text_rows(reader, image)
+    prefix_inferred = False
+    for text, confidence, row in rows:
         readings = _parse_plate_reading(text, confidence)
-        if not readings and text and text[0].isdigit():
+        if not readings and not vertical and len(text) >= 5 and text[0].isdigit() and not prefix_inferred:
+            prefix_inferred = True
             prefix = _infer_region_prefix(reader, image, row)
             if prefix:
                 readings = _parse_plate_reading(text, confidence, prefix)
         for plate, score in readings:
             candidates[plate] = max(candidates.get(plate, 0.0), score)
-    return candidates
+    return candidates, vertical
 
 
 def _resize_ocr_image(image, cv2, scale: float = 1.0, max_dimension: int = 1280):
@@ -304,40 +334,44 @@ def read_plate(image: Path) -> tuple[str, float, list[list[float]], bool]:
         import numpy as np
         with Image.open(image) as source:
             img = source.convert("RGB")
-            frame = np.asarray(img)
+            frame = cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2BGR)
             for box in results[0].boxes:
                 x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
                 boxes.append([x1, y1, x2, y2])
         if _reader is None:
-            import easyocr
-            _reader = easyocr.Reader(["en"], gpu=False, detector=True, verbose=False)
+            from rapidocr_onnxruntime import RapidOCR
+            _reader = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
 
-        views = []
-        if boxes:
-            for x1, y1, x2, y2 in boxes:
-                left, top = max(0, x1), max(0, y1)
-                right, bottom = min(img.width, x2), min(img.height, y2)
-                if right <= left or bottom <= top:
-                    continue
-                crop = np.asarray(img.crop((left, top, right, bottom)))
-                views.append(_resize_ocr_image(crop, cv2, scale=1.5))
+        base_view = _resize_ocr_image(frame, cv2)
+        base_candidates, vertical_text = _plate_candidates_from_view(_reader, base_view)
+        candidate_views = [base_candidates]
+        best_confidence = max((score for view in candidate_views for score in view.values()), default=0.0)
+        should_try_rotations = (
+            best_confidence < 0.8
+            and (vertical_text or not base_candidates or 0.5 <= best_confidence)
+        )
+        if should_try_rotations:
+            for rotation in (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
+                rotated = cv2.rotate(base_view, rotation)
+                rotated_candidates, _ = _plate_candidates_from_view(_reader, rotated)
+                candidate_views.append(rotated_candidates)
+                best_confidence = max(best_confidence,
+                                      max(candidate_views[-1].values(), default=0.0))
+                if best_confidence >= 0.9:
+                    break
 
+        if not any(candidate_views) and boxes:
+            x1, y1, x2, y2 = max(boxes, key=lambda box: (box[2] - box[0]) * (box[3] - box[1]))
+            left, top = max(0, x1), max(0, y1)
+            right, bottom = min(img.width, x2), min(img.height, y2)
+            if right > left and bottom > top:
                 pad_x = max(1, round((right - left) * 0.08))
                 pad_y = max(1, round((bottom - top) * 0.08))
-                padded = np.asarray(img.crop((max(0, left - pad_x), max(0, top - pad_y),
-                                              min(img.width, right + pad_x), min(img.height, bottom + pad_y))))
-                views.append(_resize_ocr_image(padded, cv2))
-        else:
-            views.append(_resize_ocr_image(frame, cv2))
-
-        candidate_views = [_plate_candidates_from_view(_reader, view) for view in views]
-        best_confidence = max((score for view in candidate_views for score in view.values()), default=0.0)
-        if boxes and best_confidence < 0.45:
-            candidate_views.append(_plate_candidates_from_view(_reader, _resize_ocr_image(frame, cv2)))
-            best_confidence = max((score for view in candidate_views for score in view.values()), default=0.0)
-        if best_confidence < 0.45 and not boxes and max(frame.shape[:2]) <= 640:
-            enlarged = _resize_ocr_image(frame, cv2, scale=1.5)
-            candidate_views.append(_plate_candidates_from_view(_reader, enlarged))
+                crop = frame[max(0, top - pad_y):min(img.height, bottom + pad_y),
+                             max(0, left - pad_x):min(img.width, right + pad_x)]
+                crop_candidates, _ = _plate_candidates_from_view(
+                    _reader, _resize_ocr_image(crop, cv2, scale=2.0))
+                candidate_views.append(crop_candidates)
 
         scores_by_plate = {}
         candidate_order = []
@@ -346,7 +380,7 @@ def read_plate(image: Path) -> tuple[str, float, list[list[float]], bool]:
                 if plate not in scores_by_plate:
                     candidate_order.append(plate)
                     scores_by_plate[plate] = []
-                scores_by_plate.setdefault(plate, []).append(score)
+                scores_by_plate[plate].append(score)
         if not scores_by_plate:
             return "", 0, boxes, True
 

@@ -110,6 +110,39 @@ def match_registered_plate(plate: str, vehicles: list[Vehicle], confidence: floa
     return (candidates[0], True) if len(candidates) == 1 else (None, False)
 
 
+def ocr_plate_crop(reader, crop, cv2, np) -> tuple[str, float]:
+    """Read a plate crop using multiple image variants and join OCR text chunks."""
+    rgb = np.asarray(crop.convert("RGB"))
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    height, width = bgr.shape[:2]
+    if width == 0 or height == 0:
+        return "", 0.0
+    scale = max(2, min(4, (480 + width - 1) // width))
+    enlarged = cv2.resize(bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    gray = cv2.cvtColor(enlarged, cv2.COLOR_BGR2GRAY)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+    thresholded = cv2.threshold(clahe, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
+    variants = [enlarged, cv2.cvtColor(clahe, cv2.COLOR_GRAY2BGR), cv2.cvtColor(thresholded, cv2.COLOR_GRAY2BGR)]
+    candidates: list[tuple[str, float]] = []
+    for variant in variants:
+        detections = reader.readtext(variant, detail=1, paragraph=False,
+                                     allowlist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        if not detections:
+            continue
+        # EasyOCR can split a plate into multiple text boxes (e.g. region, digits,
+        # suffix). Join them in reading order instead of keeping only one fragment.
+        detections.sort(key=lambda item: (min(point[1] for point in item[0]), min(point[0] for point in item[0])))
+        text = normalized("".join(item[1] for item in detections))
+        confidence = sum(float(item[2]) for item in detections) / len(detections)
+        if text:
+            candidates.append((text, confidence))
+    if not candidates:
+        return "", 0.0
+    # Prefer a complete plate-sized candidate, then confidence; OCR often returns
+    # only one segment on the unprocessed image and a full read after preprocessing.
+    return max(candidates, key=lambda item: (min(len(item[0]), 10), item[1]))
+
+
 def read_plate(image: Path) -> tuple[str, float, list[list[float]], bool]:
     global _model, _reader
     if not MODEL_PATH.exists():
@@ -126,7 +159,11 @@ def read_plate(image: Path) -> tuple[str, float, list[list[float]], bool]:
         for box in results[0].boxes:
             x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
             boxes.append([x1, y1, x2, y2])
-            crops.append(img.crop((max(0, x1), max(0, y1), min(img.width, x2), min(img.height, y2))))
+            # Include a small margin so characters near the detector's box edge
+            # are not clipped before OCR.
+            pad_x, pad_y = int((x2 - x1) * 0.06), int((y2 - y1) * 0.12)
+            crops.append(img.crop((max(0, x1 - pad_x), max(0, y1 - pad_y),
+                                   min(img.width, x2 + pad_x), min(img.height, y2 + pad_y))))
         if not crops:
             return "", 0, [], True
         if _reader is None:
@@ -136,20 +173,13 @@ def read_plate(image: Path) -> tuple[str, float, list[list[float]], bool]:
         import numpy as np
         texts = []
         for crop in crops:
-            # EasyOCR doesn't accept PIL Image instances. Convert to a BGR ndarray,
-            # which is one of EasyOCR's supported input types.
-            crop_array = cv2.cvtColor(np.asarray(crop.convert("RGB")), cv2.COLOR_RGB2BGR)
-            # Upscale small plate crops so the character recognizer has more pixels.
-            if crop_array.shape[1] < 480:
-                scale = max(2, min(4, (480 + crop_array.shape[1] - 1) // max(1, crop_array.shape[1])))
-                crop_array = cv2.resize(crop_array, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-            result = _reader.readtext(crop_array, detail=1, allowlist="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
-            if result:
-                texts.append(max(result, key=lambda item: item[2]))
+            text, score = ocr_plate_crop(_reader, crop, cv2, np)
+            if text:
+                texts.append((text, score))
         if not texts:
             return "", 0, boxes, True
-        best = max(texts, key=lambda item: item[2])
-        return normalized(best[1]), float(best[2]), boxes, True
+        best = max(texts, key=lambda item: (min(len(item[0]), 10), item[1]))
+        return best[0], float(best[1]), boxes, True
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Model gagal memproses gambar: {exc}") from exc
 

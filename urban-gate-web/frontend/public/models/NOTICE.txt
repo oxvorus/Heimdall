@@ -1,0 +1,4 @@
+UrbanGate includes the RapidOCR PP-OCRv4 recognition model from rapidocr-onnxruntime 1.4.4.
+Upstream project: https://github.com/RapidAI/RapidOCR
+The model is run locally in the browser through ONNX Runtime Web.
+It is distributed under the Apache License, Version 2.0; see LICENSE-2.0.txt.

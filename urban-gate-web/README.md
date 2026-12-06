@@ -1,29 +1,8 @@
 # UrbanGate Web — MVP UAS
 
-Dashboard prototipe akses gerbang kendaraan berbasis deteksi plat. UI memakai React + Vite; API memakai FastAPI + SQLite. YOLO (`plat.pt`) mendeteksi area plat, lalu RapidOCR membaca karakter. Gerbang bersifat simulasi.
-
-Model dicari berurutan di `backend/plat.pt`, lalu di root repository (untuk checkout Heimdall). Model YOLO hanya mendeteksi bounding box plat; RapidOCR adalah tahap OCR terpisah.
-
-> Repository Heimdall sudah menyertakan `plat.pt` di root. Karena itu web menggunakan bobot yang sama tanpa menyimpan salinan kedua. Pada pemasangan standalone, salin `plat.pt` ke `backend/plat.pt`.
+Dashboard prototipe akses gerbang kendaraan berbasis deteksi plat. Frontend memakai React + Vite. YOLO dan RapidOCR berjalan langsung di browser melalui ONNX Runtime Web, dengan Tesseract.js sebagai OCR cadangan; aplikasi web ini tidak membutuhkan backend atau HTTP API. Gerbang hanya simulasi.
 
 ## Menjalankan di Windows
-
-### Backend
-
-```powershell
-cd backend
-py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
-```
-
-API docs tersedia di http://localhost:8000/docs. Model YOLO dan OCR dimuat saat API mulai; inferensi pertama dapat memerlukan waktu ekstra untuk pemanasan.
-
-### Frontend
-
-Di terminal lain:
 
 ```powershell
 cd frontend
@@ -31,15 +10,21 @@ npm install
 npm run dev
 ```
 
-Buka http://localhost:3000. URL API dapat dioverride dengan `VITE_API_URL` sebelum menjalankan Vite.
+Buka http://localhost:3000. Biarkan terminal Vite tetap berjalan. Untuk Live Scan, pilih **Mulai webcam**, izinkan akses kamera, lalu ambil gambar atau unggah foto.
 
-Pada halaman Live Scan, pilih **Mulai webcam**, izinkan akses kamera di browser, lalu pilih **Ambil gambar & scan** untuk mengirim foto ke API. Akses webcam memerlukan localhost atau HTTPS. Pembacaan plat memerlukan file model `plat.pt` di `backend/` atau root repository; tanpa model, foto tetap bisa diunggah tetapi deteksi otomatis tidak tersedia. YOLO dan RapidOCR dimuat saat API mulai. OCR membaca gambar penuh, mengelompokkan teks berdasarkan orientasi baris, dan mencoba rotasi 90 derajat saat teks terdeteksi vertikal atau hasil awal belum meyakinkan. Bacaan yang tidak cukup yakin tetap perlu ditinjau petugas.
+Model browser tersedia sebagai aset lokal di `frontend/public/models/`, termasuk model pengenalan teks RapidOCR PP-OCRv4. Runtime WebAssembly, data Tesseract, dan font fallback juga berjalan lokal; setelah dependency terpasang dan server aplikasi dijalankan, pemrosesan OCR tidak memerlukan internet atau API eksternal.
 
-## Catatan demo
+Parser menerapkan pola plat Indonesia: 1-2 huruf kode wilayah, 1-4 angka, lalu 1-3 huruf seri. Spasi yang terbaca membantu menentukan batas kelompok; huruf hanya dipakai pada kelompok huruf dan angka pada kelompok angka, dengan skor alternatif OCR untuk karakter ambigu. Hasil ditampilkan dengan spasi antarkelompok, sementara data tetap disimpan tanpa spasi agar pencocokan konsisten. Upload dan webcam menggunakan jalur pengenalan yang sama; jika deteksi plat luput, OCR mencoba pemindaian horizontal multiukuran dan hasilnya tetap memerlukan pemeriksaan petugas.
 
-- Database SQLite dan gambar unggahan dibuat otomatis di `backend/urbangate.db` dan `backend/uploads/`.
-- Seed demo: tiga kendaraan contoh. Jangan gunakan data kendaraan nyata tanpa izin.
-- `plat.pt` adalah model deteksi, bukan OCR. OCR diproses terpisah oleh RapidOCR.
-- Bila model tidak menemukan plat, buka detail scan dan koreksi teks untuk demonstrasi alur verifikasi manusia.
-- Keputusan gerbang hanya mengubah indikator simulasi web, tidak mengendalikan perangkat fisik.
-- Data demo lokal tidak disiapkan untuk penggunaan produksi: belum ada autentikasi, role-based access, retensi otomatis, atau hardening keamanan.
+## Data lokal
+
+- Daftar kendaraan, pengaturan, log akses, dan gambar disimpan di IndexedDB pada browser/perangkat ini.
+- Tiga kendaraan demo dimasukkan saat pertama kali dibuka. Data tidak dibagikan antar-browser atau antar-perangkat.
+- Menghapus data situs di browser akan menghapus seluruh data UrbanGate lokal.
+- `plat.pt` adalah model deteksi plat, bukan OCR. Aset `plat.onnx` adalah konversi untuk browser; RapidOCR membaca karakter plat setelah deteksi dan Tesseract.js menjadi cadangan.
+- Model pengenalan teks RapidOCR PP-OCRv4 didistribusikan di bawah Apache License 2.0; lihat `frontend/public/models/LICENSE-2.0.txt` dan `frontend/public/models/NOTICE.txt`.
+- Semua keputusan gerbang hanya memperbarui indikator simulasi web dan tidak mengendalikan perangkat fisik.
+
+Folder `backend/` berisi backend FastAPI versi sebelumnya dan tidak perlu dijalankan untuk frontend browser-only ini.
+
+> Gunakan hanya data yang diizinkan. Demo lokal ini belum memiliki autentikasi, retensi otomatis, atau hardening keamanan untuk penggunaan produksi.
